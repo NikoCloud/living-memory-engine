@@ -145,6 +145,31 @@ Expected response (200 OK):
 }
 ```
 
+**Note:** The actual LLM summarizer must be reachable at `LME_SUMMARIZER_ENDPOINT`. If it's not set or unreachable, the ingest will fail with 502.
+
+---
+
+## Step 6: Run the Live Demo (Optional)
+
+A demonstration script is provided that shows the full trait mutation effect:
+
+```bash
+python demo_manual.py
+```
+
+It will:
+- Show Aria's initial traits
+- Simulate a summarizer output
+- Display expected delta application
+- Show resulting effective traits
+
+For a real ingestion using the actual summarizer, ensure your endpoint is running and then:
+
+```bash
+python -m backend.cli ingest aria demo_session.json
+curl http://127.0.0.1:8767/character/aria/context
+```
+
 ---
 
 ## Step 6: Verify Memory

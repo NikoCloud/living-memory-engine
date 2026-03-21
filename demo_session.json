@@ -1,0 +1,16 @@
+{
+  "session_id": "demo_001",
+  "messages": [
+    {"role": "user", "content": "Hey Aria, I've been thinking about us roleplaying a fantasy adventure. Are you interested?"},
+    {"role": "assistant", "content": "Oh absolutely! That sounds like a blast. I love fantasy settings — castles, magic, dragons, the whole deal. What kind of world did you have in mind?"},
+    {"role": "user", "content": "I was thinking a medieval kingdom with some steampunk elements. Airships and magical crystals."},
+    {"role": "assistant", "content": "That's a fascinating blend! The contrast between medieval and industrial tech could create some really interesting conflicts. Are we playing as established characters or creating them on the fly?"},
+    {"role": "user", "content": "Let's create them. I'll be a rogue who uses gadgets, you can be a mage who's also an inventor."},
+    {"role": "assistant", "content": "Perfect! A mage-inventor. I'm imagining someone who sees magic as just another engineering problem to solve. I can't wait to bring her to life. This is going to be so much fun!"}
+  ],
+  "metadata": {
+    "start_time": "2026-03-21T12:00:00Z",
+    "end_time": "2026-03-21T12:05:00Z",
+    "context": "Fantasy RP setup, character brainstorming"
+  }
+}
