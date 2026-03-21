@@ -183,40 +183,38 @@ lme/
 
 ## 🚀 Getting Started
 
+**LME v0.2 is a backend-only release. SillyTavern integration is planned for v0.3.**
+
+See the complete setup guide: [SETUP_ST_V0.2.md](SETUP_ST_V0.2.md)
+
 ### Prerequisites
 - Python 3.11+
-- Node.js (for SillyTavern extension build)
-- SQLite 3.35+ (for FTS5 and sqlite-vec)
-- ~1GB free RAM for embedding model
+- An OpenAI-compatible LLM endpoint for summarization (KoboldCPP, OpenRouter, etc.)
+- Port 8767 available
+- ~500MB RAM for embedding model (loaded at runtime)
 
-### Quickstart
+### Quickstart (Backend Testing)
 
 ```bash
 # Clone and setup
 git clone https://github.com/NikoCloud/living-memory-engine
 cd living-memory-engine
-
-# Backend
 python -m venv .venv
-source .venv/bin/activate
+.venv\Scripts\activate  # Windows
+# or source .venv/bin/activate (Linux/macOS)
 pip install -r requirements.txt
-uvicorn backend.main:app --reload
 
-# Extension
-cd extension
-npm install
-npm run build
-# Copy dist/lme_extension.js to your SillyTavern/extensions folder
+# Configure environment
+set LME_SUMMARIZER_ENDPOINT=http://localhost:5001/v1
+set LME_SUMMARIZER_MODEL=qwen3-14b
+
+# Start the engine
+uvicorn backend.main:app --host 127.0.0.1 --port 8767
+
+# In another terminal: register a character and ingest a session (see SETUP_ST_V0.2.md)
 ```
 
-Configuration is handled via environment variables or a `.env` file:
-
-```env
-LME_DB_PATH=./lme_data/
-LME_EMBEDDING_MODEL=Qwen3-Embedding-0.6B
-LME_SUMMARIZER_MODEL=openrouter/anthropic/claude-haiku-4-5
-LME_TOKEN_BUDGET=1200
-```
+For detailed step-by-step instructions, character registration, manual ingestion, and verification: **[SETUP_ST_V0.2.md](SETUP_ST_V0.2.md)**
 
 ---
 
