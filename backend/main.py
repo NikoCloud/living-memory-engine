@@ -72,12 +72,10 @@ def ingest(req: IngestRequest, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=409, detail="Another ingestion is already in progress for this character")
 
     try:
-        # Begin transaction
         cur = conn.cursor()
-        cur.execute("BEGIN")
+        # SQLite starts transaction implicitly on first DML; no explicit BEGIN needed
 
         # Load or create character
-        # Removed FOR UPDATE (not supported in SQLite; we use threading lock instead)
         cur.execute("SELECT id, base_traits_json, current_deltas_json FROM characters WHERE id = ?", (req.character_id,))
         row = cur.fetchone()
         if row is None:
@@ -147,7 +145,7 @@ def ingest(req: IngestRequest, background_tasks: BackgroundTasks):
                 (
                     char_id,
                     trait,
-                    0.0, 
+                    0.0,
                     new_delta,
                     delta_val,
                     episode_id,
@@ -178,6 +176,9 @@ def ingest(req: IngestRequest, background_tasks: BackgroundTasks):
             "salience": salience,
             "effective_traits": fluid.compute_effective()
         }
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         lock.release()
 

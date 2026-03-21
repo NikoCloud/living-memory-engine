@@ -38,13 +38,12 @@ Given a conversation session, produce a JSON summary with the following keys:
 Traits are: warmth, confidence, formality, curiosity, enthusiasm, caution, imagination, empathy.
 Return ONLY valid JSON, no additional text."""
 
-        # Build simple message list
         payload_messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps({
                 "session_meta": session_meta,
                 "messages": messages
- }, indent=2)}
+            }, indent=2)}
         ]
 
         payload = {
@@ -61,7 +60,17 @@ Return ONLY valid JSON, no additional text."""
         )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
-        return json.loads(content)
+
+        # Try to extract JSON from the response (some models add extra text)
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            # Find first { and last } and parse that substring
+            start = content.find('{')
+            end = content.rfind('}') + 1
+            if start != -1 and end != -1:
+                return json.loads(content[start:end])
+            raise
 
 
 def get_summarizer_from_env():

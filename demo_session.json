@@ -1,4 +1,5 @@
 {
+  "character_id": "aria",
   "session_id": "demo_001",
   "messages": [
     {"role": "user", "content": "Hey Aria, I've been thinking about us roleplaying a fantasy adventure. Are you interested?"},
