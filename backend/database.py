@@ -1,125 +1,91 @@
 """
-LME Database Schema
--------------------
-Multi-character SQLite with FTS5 for full-text search.
-All tables scoped by character_id.
+LME v0.2 — Database schema (SQLite)
 """
 
 import sqlite3
 from pathlib import Path
+from typing import Optional
 
 
-SCHEMA = """
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
-
--- Characters registry
-CREATE TABLE IF NOT EXISTS characters (
-    id          TEXT PRIMARY KEY,          -- slug: "aria", "eve", "nyx"
-    name        TEXT NOT NULL,
-    created_at  TEXT NOT NULL,
-    config_path TEXT NOT NULL              -- path to fluid_core.yaml
-);
-
--- Episodic log: one row per visit
-CREATE TABLE IF NOT EXISTS visits (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    character_id    TEXT NOT NULL REFERENCES characters(id),
-    started_at      TEXT NOT NULL,
-    ended_at        TEXT NOT NULL,
-    raw_summary     TEXT,                  -- LLM-generated visit summary
-    emotional_tone  TEXT,                  -- extracted: positive/negative/mixed/neutral
-    intensity       REAL DEFAULT 0.5,      -- 0.0-1.0, from summarizer
-    topics          TEXT,                  -- comma-separated extracted topics
-    key_expressions TEXT,                  -- notable phrases/callbacks
-    amplified       INTEGER DEFAULT 0      -- 1 if user starred this visit
-);
-
--- Salience scores: one row per (character, topic/fact)
-CREATE TABLE IF NOT EXISTS salience_scores (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    character_id    TEXT NOT NULL REFERENCES characters(id),
-    key             TEXT NOT NULL,         -- normalized topic/fact key
-    raw_text        TEXT NOT NULL,         -- canonical text representation
-    mention_count   INTEGER DEFAULT 1,
-    first_seen      TEXT NOT NULL,
-    last_mentioned  TEXT NOT NULL,
-    score           REAL DEFAULT 0.0,      -- computed salience (0.0-1.0)
-    decayed_at      TEXT,                  -- last decay calculation timestamp
-    UNIQUE(character_id, key)
-);
-
--- Character development log: audit trail for fluid core mutations
-CREATE TABLE IF NOT EXISTS mutation_log (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    character_id    TEXT NOT NULL REFERENCES characters(id),
-    timestamp       TEXT NOT NULL,
-    parameter       TEXT NOT NULL,         -- e.g. "Personality.Stoic"
-    tier            TEXT NOT NULL,         -- Ephemeral/Fluid/Solid/Bedrock
-    old_value       TEXT,
-    new_value       TEXT NOT NULL,
-    evidence        TEXT NOT NULL,         -- summary of triggering evidence
-    visit_count     INTEGER NOT NULL       -- how many visits triggered this
-);
-
--- FTS5 virtual table over visits for topic search
-CREATE VIRTUAL TABLE IF NOT EXISTS visits_fts USING fts5(
-    raw_summary,
-    topics,
-    key_expressions,
-    content='visits',
-    content_rowid='id'
-);
-
--- FTS5 triggers to keep visits_fts in sync
-CREATE TRIGGER IF NOT EXISTS visits_ai AFTER INSERT ON visits BEGIN
-    INSERT INTO visits_fts(rowid, raw_summary, topics, key_expressions)
-    VALUES (new.id, new.raw_summary, new.topics, new.key_expressions);
-END;
-
-CREATE TRIGGER IF NOT EXISTS visits_ad AFTER DELETE ON visits BEGIN
-    INSERT INTO visits_fts(visits_fts, rowid, raw_summary, topics, key_expressions)
-    VALUES ('delete', old.id, old.raw_summary, old.topics, old.key_expressions);
-END;
-
-CREATE TRIGGER IF NOT EXISTS visits_au AFTER UPDATE ON visits BEGIN
-    INSERT INTO visits_fts(visits_fts, rowid, raw_summary, topics, key_expressions)
-    VALUES ('delete', old.id, old.raw_summary, old.topics, old.key_expressions);
-    INSERT INTO visits_fts(rowid, raw_summary, topics, key_expressions)
-    VALUES (new.id, new.raw_summary, new.topics, new.key_expressions);
-END;
-"""
-
-
-def connect(db_path: str | Path) -> sqlite3.Connection:
-    """Connect to LME database and ensure schema exists."""
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+def connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
-    conn.commit()
+    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
-def get_character(conn: sqlite3.Connection, character_id: str) -> sqlite3.Row | None:
-    return conn.execute(
-        "SELECT * FROM characters WHERE id = ?", (character_id,)
-    ).fetchone()
-
-
-def create_character(
-    conn: sqlite3.Connection,
-    character_id: str,
-    name: str,
-    config_path: str,
-) -> None:
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+def create_tables(conn: sqlite3.Connection):
     conn.execute(
-        "INSERT OR IGNORE INTO characters (id, name, created_at, config_path) VALUES (?,?,?,?)",
-        (character_id, name, now, config_path),
+        """
+        CREATE TABLE IF NOT EXISTS characters (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            base_traits_json TEXT NOT NULL,
+            current_deltas_json TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS episodes (
+            id TEXT PRIMARY KEY,               -- session_id from ST
+            character_id TEXT NOT NULL,
+            start_time TIMESTAMP NOT NULL,
+            end_time TIMESTAMP NOT NULL,
+            summary_json TEXT NOT NULL,        -- full structured summary
+            salience REAL NOT NULL,            -- initial salience (from recurrence)
+            search_text TEXT,                  -- concatenated topics/tone/phrases
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (character_id) REFERENCES characters(id),
+            UNIQUE(character_id, id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS episode_topics (
+            episode_id TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            PRIMARY KEY (episode_id, topic),
+            FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trait_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            character_id TEXT NOT NULL,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            trait_name TEXT NOT NULL,
+            old_value REAL NOT NULL,
+            new_value REAL NOT NULL,
+            delta REAL NOT NULL,
+            episode_id TEXT,
+            evidence TEXT,
+            FOREIGN KEY (character_id) REFERENCES characters(id),
+            FOREIGN KEY (episode_id) REFERENCES episodes(id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS suppress_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            character_id TEXT NOT NULL,
+            episode_id TEXT NOT NULL,
+            suppress_json TEXT NOT NULL,       -- {"trait": factor}
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (character_id) REFERENCES characters(id),
+            FOREIGN KEY (episode_id) REFERENCES episodes(id)
+        )
+        """
+    )
+    # Indexes
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_episodes_char ON episodes(character_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_episodes_salience ON episodes(salience DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_episode_topics_topic ON episode_topics(topic)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_trait_log_char ON trait_log(character_id)")
     conn.commit()
-
-
-def list_characters(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    return conn.execute("SELECT * FROM characters ORDER BY name").fetchall()

@@ -16,10 +16,10 @@
 ## v0.2 Scope
 
 ### ✅ In Scope
-- Full-session ingestion (one memory per conversation session)
+- Full-session ingestion → **one episode per conversation session**
 - Real summarizer integration (configurable OpenAI-compatible endpoint)
 - Additive trait mutation with bounded deltas
-- Per-visit trait suppression (transparent dampening, non-destructive)
+- Per-episode trait suppression (transparent dampening, non-destructive)
 - CLI tool for local testing and ops (`lme` command)
 - `/lme-forget` endpoint (manual salience reduction + trait rollback)
 - Sentinel daemon + nightly decay cron (optional)

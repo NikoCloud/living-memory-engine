@@ -1,234 +1,351 @@
 """
-LME FastAPI — Main Application
---------------------------------
-Minimal endpoints for v0.1:
-  POST /characters                  - register a character
-  GET  /characters                  - list characters
-  POST /visits/ingest               - ingest a completed visit
-  GET  /characters/{id}/context     - get context packet for LLM injection
-  GET  /characters/{id}/salience    - inspect salience scores
-  GET  /characters/{id}/core        - read fluid core YAML
-  POST /characters/{id}/amplify/{visit_id}  - star a visit
-  POST /admin/decay                 - run decay on all characters
+LME v0.2 — FastAPI main application
 """
 
 import os
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+import threading
+from datetime import datetime
+from typing import Dict, List, Optional
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse
+import json as json_mod
+import requests
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from pydantic import BaseModel
 
-from .database import connect, create_character, list_characters, get_character
-from .fluid_core import initialize_character, read_core, get_summary, check_and_apply_mutations
-from .models import LMEConfig, Character, VisitIngestion, ContextPacket
-from .salience import update_salience, get_top_salience, run_decay
-from .summarizer import summarize_visit
+from .config import Config
+from .database import connect, create_tables
+from .fluid_core import FluidCore
+from .summarizer import Summarizer, get_summarizer_from_env
 
-# Load config from env
-config = LMEConfig(
-    db_path=os.getenv("LME_DB_PATH", "./lme.sqlite"),
-    characters_dir=os.getenv("LME_CHARACTERS_DIR", "./characters"),
-    decay_factor=float(os.getenv("LME_DECAY_FACTOR", "0.05")),
-    consolidation_window_days=int(os.getenv("LME_WINDOW_DAYS", "90")),
-    token_budget=int(os.getenv("LME_TOKEN_BUDGET", "1200")),
-    summarizer_base_url=os.getenv("LME_SUMMARIZER_URL", "http://localhost:5001/v1"),
-    summarizer_api_key=os.getenv("LME_SUMMARIZER_KEY", "none"),
-    summarizer_model=os.getenv("LME_SUMMARIZER_MODEL", "default"),
-    emotional_weighting=os.getenv("LME_EMOTIONAL_WEIGHTING", "false").lower() == "true",
-)
+# --- Pydantic models ---
 
-db_conn = None
+class IngestRequest(BaseModel):
+    character_id: str
+    session_id: str
+    messages: List[Dict[str, str]]
+    metadata: Dict[str, str]
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global db_conn
-    Path(config.characters_dir).mkdir(parents=True, exist_ok=True)
-    db_conn = connect(config.db_path)
-    yield
-    if db_conn:
-        db_conn.close()
+class ForgetRequest(BaseModel):
+    character_id: str
+    episode_id: Optional[str] = None
+    query: Optional[str] = None
+    rollback_deltas: bool = True
 
 
-app = FastAPI(
-    title="Living Memory Engine",
-    version="0.1.0",
-    description="Persistent, evolving character memory. Salience emerges through recurrence.",
-    lifespan=lifespan,
-)
+# --- Globals ---
 
+config = Config()
+config.validate()
+
+db_path = Path(config.db_dir) / "lme.sqlite"
+conn = connect(db_path)
+create_tables(conn)
+
+summarizer = get_summarizer_from_env()
+
+# per-character locks to serialize writes
+locks: Dict[str, threading.Lock] = {}
+
+app = FastAPI(title="Living Memory Engine", version="0.2.0")
+
+
+def get_lock(char_id: str) -> threading.Lock:
+    if char_id not in locks:
+        locks[char_id] = threading.Lock()
+    return locks[char_id]
+
+
+# --- Routes ---
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": "0.2.0", "db": str(db_path)}
 
 
-@app.post("/characters", response_model=Character)
-def register_character(character_id: str, name: str):
-    """Register a new character. Creates directory and default fluid core."""
-    if get_character(db_conn, character_id):
-        raise HTTPException(status_code=409, detail="Character already exists")
-    core_path = initialize_character(config, character_id, name)
-    create_character(db_conn, character_id, name, str(core_path))
-    return Character(id=character_id, name=name, config_path=str(core_path))
+@app.post("/ingest")
+def ingest(req: IngestRequest, background_tasks: BackgroundTasks):
+    """Ingest a full conversation session as one episode."""
+    lock = get_lock(req.character_id)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another ingestion is already in progress for this character")
 
+    try:
+        # Begin transaction
+        cur = conn.cursor()
+        cur.execute("BEGIN")
 
-@app.get("/characters")
-def list_all_characters():
-    rows = list_characters(db_conn)
-    return [dict(r) for r in rows]
+        # Load or create character
+        # Removed FOR UPDATE (not supported in SQLite; we use threading lock instead)
+        cur.execute("SELECT id, base_traits_json, current_deltas_json FROM characters WHERE id = ?", (req.character_id,))
+        row = cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Character not found")
+        char_id, base_json, deltas_json = row["id"], row["base_traits_json"], row["current_deltas_json"]
 
+        fluid = FluidCore.load(char_id, base_json, deltas_json)
 
-@app.post("/visits/ingest")
-async def ingest_visit(visit: VisitIngestion):
-    """Ingest a completed visit: summarize, score salience, check mutations."""
-    char = get_character(db_conn, visit.character_id)
-    if not char:
-        raise HTTPException(status_code=404, detail="Character not found")
+        # Summarize
+        try:
+            summary = summarizer.summarize(req.messages, req.metadata)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Summarizer failed: {e}")
 
-    char_name = char["name"]
+        # Compute recurrence salience: count prior episodes sharing at least one topic
+        topics = summary.get("topics", [])
+        if topics:
+            placeholders = ",".join("?" * len(topics))
+            query = f"""
+                SELECT COUNT(DISTINCT ep.id) as cnt
+                FROM episode_topics et
+                JOIN episodes ep ON et.episode_id = ep.id
+                WHERE et.topic IN ({placeholders}) AND ep.character_id = ?
+            """
+            cur.execute(query, topics + [char_id])
+            recurrence_count = cur.fetchone()["cnt"] or 0
+        else:
+            recurrence_count = 0
+        salience = 1.0 + 0.1 * recurrence_count
 
-    # 1. Summarize
-    summary_data = await summarize_visit(char_name, visit.transcript, config)
+        # Insert episode
+        episode_id = req.session_id
+        summary_json = json_mod.dumps(summary)
+        search_text = " ".join(topics + [summary.get("emotional_tone", "")] + summary.get("key_phrases", [])).lower()
 
-    # 2. Store visit
-    db_conn.execute(
-        """INSERT INTO visits
-           (character_id, started_at, ended_at, raw_summary, emotional_tone,
-            intensity, topics, key_expressions, amplified)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
-        (
-            visit.character_id,
-            visit.started_at,
-            visit.ended_at,
-            summary_data["summary"],
-            summary_data["emotional_tone"],
-            summary_data["intensity"],
-            ", ".join(summary_data["topics"]),
-            ", ".join(summary_data["key_expressions"]),
-            1 if visit.amplified else 0,
+        cur.execute(
+            """
+            INSERT INTO episodes (id, character_id, start_time, end_time, summary_json, salience, search_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                episode_id,
+                char_id,
+                req.metadata.get("start_time", datetime.utcnow().isoformat()),
+                req.metadata.get("end_time", datetime.utcnow().isoformat()),
+                summary_json,
+                salience,
+                search_text,
+            )
         )
-    )
-    db_conn.commit()
 
-    # 3. Update salience
-    update_salience(
-        db_conn,
-        visit.character_id,
-        summary_data["topics"],
-        config,
-        amplified=visit.amplified,
-        intensity=summary_data["intensity"],
-    )
+        # Insert topics
+        for topic in topics:
+            cur.execute("INSERT INTO episode_topics (episode_id, topic) VALUES (?, ?)", (episode_id, topic))
 
-    # 4. Check mutations
-    top = get_top_salience(db_conn, visit.character_id, limit=20)
-    mutations = check_and_apply_mutations(
-        db_conn, config, visit.character_id, top, summary_data["summary"]
-    )
+        # Apply trait deltas and suppression
+        for trait, delta in summary.get("delta", {}).items():
+            fluid.apply_delta(trait, delta, max_delta=config.max_delta_per_visit)
+        for trait, factor in summary.get("suppress", {}).items():
+            fluid.set_suppress(trait, factor)
 
-    return {
-        "status": "ok",
-        "summary": summary_data["summary"],
-        "topics_scored": len(summary_data["topics"]),
-        "mutations_applied": len(mutations),
-        "mutations": [m.model_dump() for m in mutations],
-    }
+        # Log trait changes
+        for trait, new_delta in fluid.current_deltas.items():
+            delta_val = summary.get("delta", {}).get(trait, 0.0)
+            cur.execute(
+                "INSERT INTO trait_log (character_id, trait_name, old_value, new_value, delta, episode_id, evidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    char_id,
+                    trait,
+                    0.0, 
+                    new_delta,
+                    delta_val,
+                    episode_id,
+                    json_mod.dumps({"topics": topics, "key_phrases": summary.get("key_phrases", [])})
+                )
+            )
 
+        # Snapshot suppressants for this episode (before reset)
+        cur.execute(
+            "INSERT INTO suppress_snapshots (character_id, episode_id, suppress_json) VALUES (?, ?, ?)",
+            (char_id, episode_id, json_mod.dumps(fluid.suppress))
+        )
 
-@app.get("/characters/{character_id}/context", response_model=ContextPacket)
-def get_context(character_id: str, top_n: int = 10, recent_n: int = 3):
-    """Assemble the context packet for LLM injection."""
-    char = get_character(db_conn, character_id)
-    if not char:
-        raise HTTPException(status_code=404, detail="Character not found")
+        # Reset suppressants for next episode (in-memory; not persisted)
+        fluid.reset_suppress()
 
-    # Fluid core summary
-    summary = get_summary(config, character_id)
+        # Update character deltas
+        new_deltas_json = json_mod.dumps(fluid.to_persist()["current_deltas"])
+        cur.execute(
+            "UPDATE characters SET current_deltas_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (new_deltas_json, char_id)
+        )
 
-    # Recent visits
-    rows = db_conn.execute(
-        """SELECT raw_summary FROM visits
-           WHERE character_id=? AND raw_summary IS NOT NULL
-           ORDER BY ended_at DESC LIMIT ?""",
-        (character_id, recent_n)
-    ).fetchall()
-    recent = [r["raw_summary"] for r in rows]
+        conn.commit()
 
-    # Top salience
-    top = get_top_salience(db_conn, character_id, limit=top_n)
-
-    # Rough token estimate (4 chars per token)
-    total_text = summary + " ".join(recent)
-    token_est = len(total_text) // 4
-
-    return ContextPacket(
-        character_id=character_id,
-        fluid_core_summary=summary,
-        recent_visits=recent,
-        top_salience=top,
-        token_estimate=token_est,
-    )
+        return {
+            "episode_id": episode_id,
+            "salience": salience,
+            "effective_traits": fluid.compute_effective()
+        }
+    finally:
+        lock.release()
 
 
-@app.get("/characters/{character_id}/salience")
-def get_salience(character_id: str, limit: int = 20, min_score: float = 0.0):
-    """Inspect salience scores for a character."""
-    char = get_character(db_conn, character_id)
-    if not char:
-        raise HTTPException(status_code=404, detail="Character not found")
-    top = get_top_salience(db_conn, character_id, limit=limit, min_score=min_score)
-    return {"character_id": character_id, "entries": [e.model_dump() for e in top]}
+@app.post("/lme-forget")
+def forget(req: ForgetRequest, background_tasks: BackgroundTasks):
+    """Reduce salience of matching episodes and optionally rollback trait deltas."""
+    lock = get_lock(req.character_id)
+    if not lock.acquire(blocking=True, timeout=10):
+        raise HTTPException(status_code=409, detail="Could not acquire lock for character")
 
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN")
 
-@app.get("/characters/{character_id}/core", response_class=PlainTextResponse)
-def get_fluid_core(character_id: str):
-    """Return raw YAML fluid core for inspection."""
-    char = get_character(db_conn, character_id)
-    if not char:
-        raise HTTPException(status_code=404, detail="Character not found")
-    core_path = Path(char["config_path"])
-    if not core_path.exists():
-        return "# No fluid core found"
-    return core_path.read_text(encoding="utf-8")
+        # Find target episodes
+        if req.episode_id:
+            cur.execute(
+                "SELECT id, salience FROM episodes WHERE id = ? AND character_id = ?",
+                (req.episode_id, req.character_id)
+            )
+            rows = [dict(row) for row in cur.fetchall()]
+        elif req.query:
+            pattern = f"%{req.query.lower()}%"
+            cur.execute(
+                "SELECT id, salience FROM episodes WHERE character_id = ? AND search_text LIKE ?",
+                (req.character_id, pattern)
+            )
+            rows = [dict(row) for row in cur.fetchall()]
+        else:
+            raise HTTPException(status_code=400, detail="Must provide episode_id or query")
 
+        if not rows:
+            raise HTTPException(status_code=404, detail="No matching episodes found")
 
-@app.post("/characters/{character_id}/amplify/{visit_id}")
-def amplify_visit(character_id: str, visit_id: int):
-    """Star a visit — immediately boosts salience of its topics."""
-    char = get_character(db_conn, character_id)
-    if not char:
-        raise HTTPException(status_code=404, detail="Character not found")
+        # Rollback deltas if requested
+        if req.rollback_deltas:
+            episode_ids = [r["id"] for r in rows]
+            placeholders = ",".join("?" * len(episode_ids))
+            cur.execute(
+                f"SELECT trait_name, SUM(delta) as total_delta FROM trait_log WHERE episode_id IN ({placeholders}) GROUP BY trait_name",
+                episode_ids
+            )
+            delta_rows = cur.fetchall()
+            
+            cur.execute("SELECT current_deltas_json FROM characters WHERE id = ?", (req.character_id,))
+            char_row = cur.fetchone()
+            current_deltas = json_mod.loads(char_row["current_deltas_json"])
+            
+            for row in delta_rows:
+                trait = row["trait_name"]
+                total_delta = row["total_delta"]
+                current_deltas[trait] = current_deltas.get(trait, 0.0) - total_delta
+                
+            cur.execute(
+                "UPDATE characters SET current_deltas_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (json_mod.dumps(current_deltas), req.character_id)
+            )
 
-    visit = db_conn.execute(
-        "SELECT * FROM visits WHERE id=? AND character_id=?",
-        (visit_id, character_id)
-    ).fetchone()
-    if not visit:
-        raise HTTPException(status_code=404, detail="Visit not found")
+        # Reduce salience (set to very low)
+        for ep in rows:
+            cur.execute("UPDATE episodes SET salience = 0.0 WHERE id = ?", (ep["id"],))
 
-    db_conn.execute(
-        "UPDATE visits SET amplified=1 WHERE id=?", (visit_id,)
-    )
-    db_conn.commit()
-
-    topics = [t.strip() for t in (visit["topics"] or "").split(",") if t.strip()]
-    update_salience(
-        db_conn, character_id, topics, config,
-        amplified=True, intensity=visit["intensity"] or 0.5
-    )
-
-    return {"status": "ok", "visit_id": visit_id, "topics_amplified": topics}
+        conn.commit()
+        return {"forgotten_episodes": len(rows), "rollback_applied": req.rollback_deltas}
+    finally:
+        lock.release()
 
 
 @app.post("/admin/decay")
-def admin_decay():
-    """Run salience decay on all characters."""
-    chars = list_characters(db_conn)
-    results = {}
-    for char in chars:
-        n = run_decay(db_conn, char["id"], config)
-        results[char["id"]] = n
-    return {"status": "ok", "updated": results}
+def admin_decay(background_tasks: BackgroundTasks):
+    """Nightly decay: reduce salience of all episodes by factor."""
+    if not config.decay_enabled:
+        raise HTTPException(status_code=403, detail="Decay disabled")
+    cur = conn.cursor()
+    cur.execute("SELECT id, salience FROM episodes")
+    rows = cur.fetchall()
+    count = 0
+    for row in rows:
+        new_salience = row["salience"] * config.decay_salience_factor
+        if new_salience < 0.01:
+            new_salience = 0.0
+        cur.execute("UPDATE episodes SET salience = ? WHERE id = ?", (new_salience, row["id"]))
+        count += 1
+    conn.commit()
+    return {"updated_episodes": count, "factor": config.decay_salience_factor}
+
+
+# --- Character management endpoints ---
+
+@app.get("/characters")
+def list_characters():
+    cur = conn.cursor()
+    cur.execute("SELECT id, name FROM characters")
+    rows = cur.fetchall()
+    return [{"id": r["id"], "name": r["name"]} for r in rows]
+
+@app.post("/character/register")
+def register_character(req: dict):
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM characters WHERE id = ?", (req["id"],))
+    if cur.fetchone():
+        raise HTTPException(status_code=409, detail="Character already exists")
+    cur.execute(
+        "INSERT INTO characters (id, name, base_traits_json, current_deltas_json) VALUES (?, ?, ?, ?)",
+        (
+            req["id"],
+            req.get("name", req["id"]),
+            json_mod.dumps(req["base_traits"]),
+            json_mod.dumps(req.get("current_deltas", {}))
+        )
+    )
+    conn.commit()
+    return {"status": "registered", "character_id": req["id"]}
+
+@app.get("/character/{character_id}")
+def get_character(character_id: str):
+    cur = conn.cursor()
+    cur.execute("SELECT base_traits_json, current_deltas_json FROM characters WHERE id = ?", (character_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Character not found")
+    fluid = FluidCore.load(character_id, row["base_traits_json"], row["current_deltas_json"])
+    return {
+        "character_id": character_id,
+        "base_traits": fluid.base_traits,
+        "current_deltas": fluid.current_deltas,
+        "effective_traits": fluid.compute_effective()
+    }
+
+@app.get("/character/{character_id}/traits")
+def get_traits(character_id: str):
+    cur = conn.cursor()
+    cur.execute("SELECT base_traits_json, current_deltas_json FROM characters WHERE id = ?", (character_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Character not found")
+    fluid = FluidCore.load(character_id, row["base_traits_json"], row["current_deltas_json"])
+    return {"character_id": character_id, "effective_traits": fluid.compute_effective()}
+
+@app.get("/character/{character_id}/context")
+def get_context(character_id: str, limit: int = 5):
+    cur = conn.cursor()
+    cur.execute("SELECT base_traits_json, current_deltas_json FROM characters WHERE id = ?", (character_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Character not found")
+    fluid = FluidCore.load(character_id, row["base_traits_json"], row["current_deltas_json"])
+    
+    cur.execute(
+        "SELECT id, start_time, salience, summary_json FROM episodes WHERE character_id = ? ORDER BY created_at DESC LIMIT ?",
+        (character_id, limit)
+    )
+    episodes = []
+    for r in cur.fetchall():
+        ep = dict(r)
+        ep["summary"] = json_mod.loads(ep["summary_json"])
+        del ep["summary_json"]
+        episodes.append(ep)
+    return {
+        "character_id": character_id,
+        "effective_traits": fluid.compute_effective(),
+        "recent_episodes": episodes
+    }
+
+
+# --- Startup ---
+
+@app.on_event("startup")
+def startup():
+    pass
