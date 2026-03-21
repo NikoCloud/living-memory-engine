@@ -10,10 +10,11 @@ from typing import Dict, Any, Optional
 
 
 class Summarizer:
-    def __init__(self, endpoint: str, model: str, timeout: int = 15):
+    def __init__(self, endpoint: str, model: str, timeout: int = 15, api_key: Optional[str] = None):
         self.endpoint = endpoint.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.api_key = api_key
 
     def summarize(self, messages, session_meta: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -53,9 +54,24 @@ Return ONLY valid JSON, no additional text."""
             "max_tokens": 512
         }
 
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        # OpenRouter optional but helpful headers
+        if "openrouter.ai" in self.endpoint:
+            headers["HTTP-Referer"] = "https://niyadev.com"  # or your site
+            headers["X-Title"] = "LME"
+
+        # Build URL: if endpoint already ends with /v1, use as-is; otherwise append /v1/chat/completions
+        if self.endpoint.rstrip("/").endswith("/v1"):
+            url = f"{self.endpoint.rstrip('/')}/chat/completions"
+        else:
+            url = f"{self.endpoint.rstrip('/')}/v1/chat/completions"
+
         resp = requests.post(
-            f"{self.endpoint}/v1/chat/completions",
+            url,
             json=payload,
+            headers=headers,
             timeout=self.timeout
         )
         resp.raise_for_status()
@@ -79,4 +95,6 @@ def get_summarizer_from_env():
     model = os.getenv("LME_SUMMARIZER_MODEL")
     if not endpoint or not model:
         raise RuntimeError("LME_SUMMARIZER_ENDPOINT and LME_SUMMARIZER_MODEL must be set")
-    return Summarizer(endpoint, model)
+    # If using OpenRouter, include API key header if available
+    api_key = os.getenv("OPENROUTER_API_KEY") if "openrouter.ai" in endpoint else None
+    return Summarizer(endpoint, model, api_key=api_key)
