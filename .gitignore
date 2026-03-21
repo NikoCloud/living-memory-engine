@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+lme.sqlite
+lme.sqlite-shm
+lme.sqlite-wal
+characters/*/fluid_core.yaml
+characters/*/development_log.md
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
