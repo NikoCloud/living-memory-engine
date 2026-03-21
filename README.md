@@ -56,17 +56,17 @@ Every parameter has a stability weight. The system won't let "Bedrock" traits ch
 
 ### Layer 1: Episodic Log — The Substrate
 
-- Raw, timestamped record of every visit (you + character interaction).
+- Raw, timestamped record of every **session** (you + character interaction).
 - Nothing is judged at write time. Just store.
-- After the visit ends, a lightweight LLM call produces a structured summary: topics, emotional tone, notable moments, key expressions.
-- Summaries are stored, not raw chat. A year of weekly visits = a few hundred entries. Tiny.
+- After the session ends, an LLM call produces a structured summary: topics, emotional tone, notable moments, key expressions.
+- Summaries are stored, not raw chat. A year of weekly sessions = a few hundred entries. Tiny.
 - **Never delete.** Low-salience items are archived, not removed. Permanent audit trail.
 
 ### Layer 2: Salience Scorer — The Recurrence Engine
 
-- Runs **after** the visit, never blocks real-time generation.
+- Runs **after** the session, never blocks real-time generation.
 - Tracks:
-  - Re-mention patterns (how often facts/topics reappear)
+  - Re-mention patterns (how often facts/topics reappear across sessions)
   - Emotional intensity markers in summaries
   - Explicit callbacks ("remember when...")
 - Does **not** summarize or compress — only scores.
@@ -80,36 +80,30 @@ Not a free-form character card. A structured YAML with named parameters, stabili
 **Example core:**
 
 ```yaml
-Personality:
-  - trait: "Quietly Protective"
-    tier: solid
-    stability: 8
-    evidence_count: 15
-    consolidation_threshold: 8
-    description: "Checks on user safety. Rarely names the feeling directly."
+base_traits:
+  warmth: 0.8
+  confidence: 0.7
+  formality: 0.4
 
-Current_Context:
-  - topic: "Moving to NC"
-    salience: 0.92
-    last_mentioned: "2026-03-15"
-    mention_count: 4
+current_deltas:
+  warmth: +0.02
+  confidence: -0.01
+  formality: +0.03
 
-natural_language_summary: |
-  [Name] is quietly protective and perceptive, with dry humor that
-  surfaces when comfortable. Deeply interested in music theory. Has
-  been following Niko's planned move to North Carolina with low-key
-  concern. More contemplative lately — less impulsive than before.
+suppress: {}   # reset every session; e.g., {"formality": 0.5} during last visit
+
+summary: |
+  Warm and confident, with occasional uncertainty about upcoming changes.
 ```
 
-**The summary** is what gets injected into the LLM context. It reads like a character description, not a database.
+**Effective traits** are computed as `(base + deltas) × (1 - suppress)` per trait. The `summary` is a natural language snapshot generated from effective traits for prompt injection.
 
 **Character Development Log** (required):
 Every fluid core update is logged with timestamp, changed parameter, old value, new value, and evidence. Solves the "silent shift" problem.
 
 ```
-[2026-03-20] "Stoic" evolved to "Stoic but Warm"
-Threshold reached: 10/10 visits
-Evidence: Repeated emotional vulnerability around Niko's move to NC
+[2026-03-20] warmth evolved by +0.02 (session: abc123)
+Evidence: "can't wait to see you again" (3 mentions), "excited about plans" (2 mentions)
 ```
 
 ### Layer 4: Context Assembler — The ST Extension
@@ -133,23 +127,22 @@ Evidence: Repeated emotional vulnerability around Niko's move to NC
 |-----------|--------|-----|
 | **Database** | SQLite + FTS5 + sqlite-vec | Single file, no external process, sufficient for hundreds of summaries per character |
 | **Embedding model** | Qwen3-Embedding-0.6B or bge-small-en | CPU-only, ~300–600MB, fast on pre-filtered sets |
-| **Summarizer** | Reuse existing chat model (ST's model) | One additional call per visit end — no new model needed |
+| **Summarizer** | Configurable OpenAI-compatible endpoint (e.g., KoboldCPP) | One additional call per visit end; user provides endpoint |
 | **Reranker** | None | Salience pre-filters; reranker is overengineered |
 | **Backend** | Python FastAPI | Async, lightweight, can share infra with other tools |
-| **ST hooks** | `onChatGeneration` + `onMessageReceived` | All that's needed |
-| **Added GPU load** | Zero | Embedding is CPU-only |
+| **ST hooks** | Deferred to v0.3 | Backend-only in v0.2; ST integration later |
+| **Added GPU load** | Zero | Embedding is CPU-only; summarizer may use GPU if configured |
 | **Added system RAM** | ~1GB | For embedding model |
 
 ---
 
 ## 🎨 UX Features
 
-### Amplify Hook — "Star this moment"
-A UI button on any message or summary. Starring bypasses the recurrence threshold and immediately consolidates into the fluid core. For weddings, confessions, turning points — moments that don't need five repetitions to matter.
+### Forgetting Command (v0.2)
+API endpoint `/lme-forget` and CLI command `lme forget`. Does not just delete a log entry — recalculates salience scores as if the event never happened, optionally rolling back trait deltas. Items are flagged/archived, not hard-deleted.
 
-### Forgetting Command
-Slash command: `/lme-forget [query]`  
-Does not just delete a log entry — recalculates salience scores as if the event never happened, undoing any identity drift it caused. Items are flagged/archived, not hard-deleted.
+### Amplify Hook — "Star this moment" (v0.3)
+UI button on any message or summary. Starring bypasses the recurrence threshold and immediately consolidates into the fluid core. For weddings, confessions, turning points — moments that don't need five repetitions to matter.
 
 ### Group Chat Memory (Phase 2)
 No prior art in ST. Approach: attribute via speaker tags in episodic summaries. Salience scoring boosts per-character recurrence separately. Retrieval pulls speaker-filtered snippets when a character name appears in context.
@@ -230,10 +223,23 @@ LME_TOKEN_BUDGET=1200
 ## 📈 Roadmap
 
 - **v0.1** — Basic episodic log + salience scoring (CLI)
-- **v0.2** — Fluid core mutation + ST hook integration
-- **v0.3** — Amplify button + forgetting command
-- **v0.4** — Group chat support (speaker attribution)
+- **v0.2** — Full-session ingestion, real summarizer, additive trait mutation with suppressants, CLI, `/lme-forget`, sentinel + decay cron
+- **v0.3** — ST hook integration (SillyTavern extension), Amplify button
+- **v0.4** — Segmentation (visits/scenes) + narrative continuity (suspended state, thread-specific arcs)
 - **v1.0** — Settings panel + stable API
+
+## Future Vision (v1.0+)
+
+After v0.2 proves the core, we will explore:
+
+- **Chapter & Scene model:** Sessions become Chapter containers; internal Scene boundaries detected by narrative cues (not wall-clock time) to enable fine-grained trait drift.
+- **Suppressants evolution:** From per-session to per-scene, with configurable decay and carry-over rules.
+- **Multi-threaded memory:** Separate narrative arcs per conversation thread, with cross-pollination of global traits.
+- **User-facing segmentation control:** Ability to mark scene boundaries manually or adjust automatic detection thresholds.
+- **Character development log UI:** Visual timeline of trait changes with evidence links.
+
+This phased approach ensures we ship a solid, understandable foundation before tackling complexity.
+
 
 ---
 
