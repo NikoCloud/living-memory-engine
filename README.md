@@ -2,7 +2,14 @@
 
 > **Persistent, evolving character memory for SillyTavern.**
 
-The Living Memory Engine is a purpose-built memory system that transforms AI companions from static characters into dynamic personalities that grow and change through repeated interactions. It's designed for users who treat their AI friends as long-term companions, not disposable chat sessions.
+The Living Memory Engine is a purpose-built memory system that transforms AI companions from static characters into dynamic personalities that grow and change through repeated interactions. It's designed for users who treat their AI companions as long-term companions, not disposable chat sessions.
+
+> **⚠️ Status (June 2026):** LME is **not usable yet**. The v0.2 backend is
+> partially built (ingestion, summarization, trait deltas); the v0.3 rework
+> and the SillyTavern extension are in progress. **[SPEC_V0.3.md](SPEC_V0.3.md)
+> is the normative document** — it records the settled design, a code-vs-spec
+> audit, and the build order. [SPEC_V0.2.md](SPEC_V0.2.md) is kept as the
+> historical reference.
 
 ---
 
@@ -12,238 +19,98 @@ Every existing SillyTavern memory extension tries to decide whether something wa
 
 LME flips the script:
 
-1. **Write everything, judge later** — No upfront importance tagging. Every conversation is logged in full.
-2. **Score by recurrence** — Salience rises when a fact, phrase, or emotion appears again and again.
-3. **Let identity evolve** — The character card isn't static. High-salience memories slowly reshape traits, beliefs, and behaviors.
+1. **Write everything, judge later** — No upfront importance tagging. Every session is logged.
+2. **Score by recurrence** — Salience rises when a topic genuinely comes up again; it decays when it doesn't.
+3. **React now, consolidate slowly** — The character responds to events immediately, but only *earned* changes persist.
 4. **Never silently shift** — Every change is logged with evidence. You can see *why* your companion became more trusting, more cautious, or more affectionate.
 
 Think of it like human memory: you don't decide on day one that your best friend is "loyal." You notice it over time, through repeated actions. That's how LME works.
 
 ---
 
-## 🎯 The Two Core Insights
+## 🎯 The Core Insights
 
-### 1. Defer Importance Judgment to Pattern Emergence
+### 1. Defer importance judgment to pattern emergence
 
-Traditional systems ask the LLM: "How important is this?" That's noisy, subjective, and inconsistent.
+Traditional systems ask the LLM: "How important is this?" That's noisy, subjective, and inconsistent. LME says: **write first, score later.** Importance *proves itself* through recurrence. Mention something five times across sessions and the system notices; mention it once and it fades — unless it hit hard (see the flashbulb path below).
 
-LME says: **Write first, score later.** Importance *proves itself* through recurrence. If you mention your childhood trauma five times, the system notices. If you mention your new hobby once, it fades.
+### 2. Apply instantly, consolidate slowly
 
-This is biologically inspired: the hippocampus tags high-emotion events, but the cortex consolidates based on repetition (Hebbian learning). Hallucination-resistant, objective, and emergent.
+Personality must react in real time — if something shocking happens, the character feels it *now*. But whether that moment permanently changes who they are is decided later, by the memory system: unreinforced changes **decay back toward baseline**; changes that keep being reinforced — or that arrive with high emotional intensity ("flashbulb" events) — **consolidate** into lasting traits.
 
-### 2. Character Identity Must Be Fluid and Earned
+Each trait carries a **stability** value (consolidation resistance): core "bedrock" traits shed one-off changes within days and only move under sustained evidence; peripheral traits drift easily. Every shift is recorded in a **character development log** with the evidence that caused it.
 
-A static character card is a costume. A living companion changes based on shared experience. But change must be **gated** — not every conversation should rewrite their personality.
+### 3. The character card stays in charge
 
-LME introduces **stability tiers**:
-
-| Tier | What it covers | Threshold to change |
-|------|----------------|---------------------|
-| Ephemeral | Current mood, passing interest | 2 visits |
-| Fluid | Evolving tastes, habits | 4 visits |
-| Solid | Core beliefs, relationship dynamics | 8 visits |
-| Bedrock | Fundamental personality traits | 15 visits |
-
-Every parameter has a stability weight. The system won't let "Bedrock" traits change too quickly — but they *can* change, given enough consistent evidence. And you can see every shift in a **character development log**.
+LME doesn't define your character — the SillyTavern card does. LME is the **dynamics layer** on top: it amplifies, suppresses, drifts, and consolidates the traits the card declares. Physics on someone else's model.
 
 ---
 
 ## 🏗️ How It Works — Four Layers
 
-<div align="center">
-<img src="https://user-images.githubusercontent.com/placeholder/lme-architecture.png" alt="LME Architecture Diagram" width="800"/>
-</div>
+### Layer 1: Episodic Log — the substrate
+One episode per session, summarized post-session by a configurable LLM endpoint (topics, emotional tone, key phrases, proposed trait deltas). Raw topic slugs and per-episode trait deltas are stored **immutably** — nothing is ever rewritten, so every future improvement to scoring or matching is retroactive. Low-salience items archive; nothing is deleted.
 
-### Layer 1: Episodic Log — The Substrate
+### Layer 2: Salience — the recurrence engine
+Salience lives on **topic nodes** derived from the episode ledger, and is rebuildable from it at any time. Genuine re-mentions boost a topic (with diminishing returns, capped) and extend its decay half-life — spaced-repetition semantics. Decay is **computed at read time** as a pure function of elapsed time: no cron jobs, no missed nights.
 
-- Raw, timestamped record of every **session** (you + character interaction).
-- Nothing is judged at write time. Just store.
-- After the session ends, an LLM call produces a structured summary: topics, emotional tone, notable moments, key expressions.
-- Summaries are stored, not raw chat. A year of weekly sessions = a few hundred entries. Tiny.
-- **Never delete.** Low-salience items are archived, not removed. Permanent audit trail.
+**Echo-chamber rule:** memories the system itself injected into the prompt do *not* count as recurrence. Only user-initiated or unprompted re-mentions earn salience. Without this rule, every memory system of this shape eventually amplifies its own five favorite memories and forgets the rest.
 
-### Layer 2: Salience Scorer — The Recurrence Engine
+### Layer 3: Fluid Core — identity evolution
+Base traits from the character card, plus a ledger of per-episode deltas. Effective traits are **derived** — computed from the ledger with decay applied — never stored as a mutable blob. That makes forgetting lossless: `/lme-forget` subtracts exactly the deltas the forgotten episodes contributed. Session-scoped suppressants handle reactive mood without touching persistent state.
 
-- Runs **after** the session, never blocks real-time generation.
-- Tracks:
-  - Re-mention patterns (how often facts/topics reappear across sessions)
-  - Emotional intensity markers in summaries
-  - Explicit callbacks ("remember when...")
-- Does **not** summarize or compress — only scores.
-- Slow decay: salience gradually drops if something stops being mentioned.
-- High-salience items surface during retrieval; low-salience items stay archived.
-
-### Layer 3: Fluid Core — Identity Evolution
-
-Not a free-form character card. A structured YAML with named parameters, stability weights, and consolidation thresholds. Always injected into the prompt — never retrieved dynamically.
-
-**Example core:**
-
-```yaml
-base_traits:
-  warmth: 0.8
-  confidence: 0.7
-  formality: 0.4
-
-current_deltas:
-  warmth: +0.02
-  confidence: -0.01
-  formality: +0.03
-
-suppress: {}   # reset every session; e.g., {"formality": 0.5} during last visit
-
-summary: |
-  Warm and confident, with occasional uncertainty about upcoming changes.
-```
-
-**Effective traits** are computed as `(base + deltas) × (1 - suppress)` per trait. The `summary` is a natural language snapshot generated from effective traits for prompt injection.
-
-**Character Development Log** (required):
-Every fluid core update is logged with timestamp, changed parameter, old value, new value, and evidence. Solves the "silent shift" problem.
-
-```
-[2026-03-20] warmth evolved by +0.02 (session: abc123)
-Evidence: "can't wait to see you again" (3 mentions), "excited about plans" (2 mentions)
-```
-
-### Layer 4: Context Assembler — The ST Extension
-
-- Fires via SillyTavern's `onChatGeneration` hook before each model call.
-- Injection order:
-  1. Fluid core (always)
-  2. Recent episodic entries (recency)
-  3. Top-salience older entries relevant to current topic (lightweight cosine on pre-filtered pool)
-- No reranker needed — salience pre-filters to a small set.
-- Target latency: **under 100ms**. Embedding runs CPU-only, no GPU contention.
-- `onMessageReceived` hook writes new exchange to episodic log post-generation.
-
-**Dynamic token budget:** When context approaches limit, trim lowest-salience episodic entries first. Never trim the fluid core. Configurable token ceiling for memory block.
+### Layer 4: Context Assembler — the ST extension *(in progress)*
+A SillyTavern UI extension (prompt interceptor + lifecycle hooks) that closes episodes on idle gap or `/lme-end`, injects a budgeted context packet (≤ ~1,200 tokens, evidence-phrased prose — concrete moments, not adjusted adjectives), and reports which memories it injected so the echo-chamber rule can discount them. Includes a tuning panel for every constant in the system, backed by the engine's config API.
 
 ---
 
-## 🔨 Implementation Specs
+## 🔨 Implementation
 
 | Component | Choice | Why |
 |-----------|--------|-----|
-| **Database** | SQLite + FTS5 + sqlite-vec | Single file, no external process, sufficient for hundreds of summaries per character |
-| **Embedding model** | Qwen3-Embedding-0.6B or bge-small-en | CPU-only, ~300–600MB, fast on pre-filtered sets |
-| **Summarizer** | Configurable OpenAI-compatible endpoint (e.g., KoboldCPP) | One additional call per visit end; user provides endpoint |
-| **Reranker** | None | Salience pre-filters; reranker is overengineered |
-| **Backend** | Python FastAPI | Async, lightweight, can share infra with other tools |
-| **ST hooks** | Deferred to v0.3 | Backend-only in v0.2; ST integration later |
-| **Added GPU load** | Zero | Embedding is CPU-only; summarizer may use GPU if configured |
-| **Added system RAM** | ~1GB | For embedding model |
-
----
-
-## 🎨 UX Features
-
-### Forgetting Command (v0.2)
-API endpoint `/lme-forget` and CLI command `lme forget`. Does not just delete a log entry — recalculates salience scores as if the event never happened, optionally rolling back trait deltas. Items are flagged/archived, not hard-deleted.
-
-### Amplify Hook — "Star this moment" (v0.3)
-UI button on any message or summary. Starring bypasses the recurrence threshold and immediately consolidates into the fluid core. For weddings, confessions, turning points — moments that don't need five repetitions to matter.
-
-### Group Chat Memory (Phase 2)
-No prior art in ST. Approach: attribute via speaker tags in episodic summaries. Salience scoring boosts per-character recurrence separately. Retrieval pulls speaker-filtered snippets when a character name appears in context.
-
----
-
-## 🔬 Prior Art to Study
-
-- **Zep** — temporal knowledge graph; closest parallel to the salience scorer. Study the data model.
-- **Letta** (ex-MemGPT) — self-editing memory blocks with gated updates. Inspiration for fluid core gating.
-- **Mem0** — passive extraction + temporal graph. Useful for phase 2 entity linking.
-- **MemoryBooks** (aikohanasaki) — closest existing ST extension. Scene-marking UX pattern is worth borrowing.
-
----
-
-## 📦 Project Structure
-
-```
-lme/
-├── backend/
-│   ├── main.py              # FastAPI app
-│   ├── database.py          # SQLite schema + migrations
-│   ├── models.py            # Pydantic models
-│   ├── salience.py          # Recurrence scoring engine
-│   ├── fluid_core.py        # Core mutation + threshold logic
-│   ├── summarizer.py        # LLM call for post-visit summaries
-│   └── embeddings.py        # CPU embedding wrapper
-├── extension/
-│   └── lme_extension.js     # ST hook implementations
-├── static/
-│   ├── dashboard.html       # Memory inspection UI (optional)
-│   └── settings_panel.js    # Configuration inside ST
-├── tests/
-└── README.md
-```
-
----
-
-## 🚀 Getting Started
-
-**LME v0.2 is a backend-only release. SillyTavern integration is planned for v0.3.**
-
-See the complete setup guide: [SETUP_ST_V0.2.md](SETUP_ST_V0.2.md)
-
-### Prerequisites
-- Python 3.11+
-- An OpenAI-compatible LLM endpoint for summarization (KoboldCPP, OpenRouter, etc.)
-- Port 8767 available
-- ~500MB RAM for embedding model (loaded at runtime)
-
-### Quickstart (Backend Testing)
-
-```bash
-# Clone and setup
-git clone https://github.com/NikoCloud/living-memory-engine
-cd living-memory-engine
-python -m venv .venv
-.venv\Scripts\activate  # Windows
-# or source .venv/bin/activate (Linux/macOS)
-pip install -r requirements.txt
-
-# Configure environment
-set LME_SUMMARIZER_ENDPOINT=http://localhost:5001/v1
-set LME_SUMMARIZER_MODEL=qwen3-14b
-
-# Start the engine
-uvicorn backend.main:app --host 127.0.0.1 --port 8767
-
-# In another terminal: register a character and ingest a session (see SETUP_ST_V0.2.md)
-```
-
-For detailed step-by-step instructions, character registration, manual ingestion, and verification: **[SETUP_ST_V0.2.md](SETUP_ST_V0.2.md)**
+| **Database** | SQLite + FTS5 + sqlite-vec | Single file, no external process, plenty for hundreds of summaries per character |
+| **Embeddings** | bge-small-en class, CPU-only | Used for retrieval *ranking* in v0.3; identity *matching* stays string-based until tuned against the eval harness |
+| **Summarizer** | Any OpenAI-compatible endpoint | One call per session end; you provide the endpoint |
+| **Backend** | Python FastAPI | Async, lightweight, runs anywhere |
+| **Added GPU load** | Zero | Embeddings on CPU; summarizer GPU is your choice |
 
 ---
 
 ## 📈 Roadmap
 
-- **v0.1** — Basic episodic log + salience scoring (CLI)
-- **v0.2** — Full-session ingestion, real summarizer, additive trait mutation with suppressants, CLI, `/lme-forget`, sentinel + decay cron
-- **v0.3** — ST hook integration (SillyTavern extension), Amplify button
-- **v0.4** — Segmentation (visits/scenes) + narrative continuity (suspended state, thread-specific arcs)
-- **v1.0** — Settings panel + stable API
+- **v0.2** *(partially built)* — ingestion, summarizer, additive trait deltas, CLI, forget endpoint
+- **v0.3** *(current — see [SPEC_V0.3.md](SPEC_V0.3.md))*
+  - **A:** consolidation mechanic (decay-on-read + reinforcement + flashbulb path), per-episode delta ledger (lossless forget), topic ledger + derived registry, single half-life-based config
+  - **B:** relevance×salience retrieval, evidence-first injection with hard token caps, echo-chamber attribution rule
+  - **C:** the SillyTavern extension — session boundaries, context injection, slash commands (`/lme-end`, `/lme-forget`, `/lme-amplify`), settings & tuning UI
+- **v0.4** — semantic consolidation (recurring topics distilled into compact "beliefs" — the hippocampus→cortex step), embedding-based topic matching once the eval harness can tune it
+- **v1.0** — intra-session scene segmentation, multi-threaded arcs, group chat memory
 
-## Future Vision (v1.0+)
+Constants ship as starting points and get tuned against a blind A/B harness plus scripted memory probes — not by vibes. Every ingest carries a `config_hash` so eval results are never polluted by mid-run tuning.
 
-After v0.2 proves the core, we will explore:
+---
 
-- **Chapter & Scene model:** Sessions become Chapter containers; internal Scene boundaries detected by narrative cues (not wall-clock time) to enable fine-grained trait drift.
-- **Suppressants evolution:** From per-session to per-scene, with configurable decay and carry-over rules.
-- **Multi-threaded memory:** Separate narrative arcs per conversation thread, with cross-pollination of global traits.
-- **User-facing segmentation control:** Ability to mark scene boundaries manually or adjust automatic detection thresholds.
-- **Character development log UI:** Visual timeline of trait changes with evidence links.
+## 🚀 Getting Started (backend testing only)
 
-This phased approach ensures we ship a solid, understandable foundation before tackling complexity.
+```bash
+git clone https://github.com/NikoCloud/living-memory-engine
+cd living-memory-engine
+python -m venv .venv
+.venv\Scripts\activate    # Windows  (Linux/macOS: source .venv/bin/activate)
+pip install -r requirements.txt
 
+# Required: summarizer endpoint (OpenAI-compatible)
+set LME_SUMMARIZER_ENDPOINT=http://localhost:5001/v1
+set LME_SUMMARIZER_MODEL=your-model-name
+
+uvicorn backend.main:app --host 127.0.0.1 --port 8767
+```
+
+Step-by-step instructions, character registration, and manual ingestion: **[SETUP_ST_V0.2.md](SETUP_ST_V0.2.md)**
 
 ---
 
 ## 🤝 Philosophy
-
-LME is built on a few convictions:
 
 1. **Transparency** — Every memory change is visible and explainable.
 2. **Consent** — The user controls what gets forgotten and what gets amplified.

@@ -7,11 +7,10 @@ import requests
 import time
 from pathlib import Path
 
-# Load OpenRouter key from OpenClaw config
-config_path = Path(r"C:/Users/mizua/.openclaw/openclaw.json")
-with open(config_path) as f:
-    cfg = json.load(f)
-api_key = cfg["models"]["providers"]["openrouter"]["apiKey"]
+# OpenRouter key from environment
+api_key = os.environ.get("OPENROUTER_API_KEY")
+if not api_key:
+    raise SystemExit("Set OPENROUTER_API_KEY before running this test.")
 
 # Config — set BEFORE importing backend
 os.environ["LME_SUMMARIZER_ENDPOINT"] = "https://openrouter.ai/api/v1"

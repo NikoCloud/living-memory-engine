@@ -148,7 +148,7 @@ Environment variables or `config.yaml`:
 
 ```yaml
 summarizer:
-  endpoint: "http://100.67.149.111:5001/v1/chat/completions"
+  endpoint: "http://localhost:5001/v1/chat/completions"
   model: "qwen3-14b"
   timeout_seconds: 15
 

@@ -6,6 +6,11 @@ __pycache__/
 lme.sqlite
 lme.sqlite-shm
 lme.sqlite-wal
+lme_data/
+lme_data_*/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
 characters/*/fluid_core.yaml
 characters/*/development_log.md
 .venv/

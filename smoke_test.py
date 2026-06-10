@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 # Config
-os.environ["LME_SUMMARIZER_ENDPOINT"] = "http://100.67.149.111:5001/v1"
+os.environ["LME_SUMMARIZER_ENDPOINT"] = "http://localhost:5001/v1"
 os.environ["LME_SUMMARIZER_MODEL"] = "qwen3-14b"
 os.environ["LME_DB_DIR"] = "./lme_data"
 

@@ -16,9 +16,8 @@
 ## Step 1: Clone & Install
 
 ```bash
-cd C:/Users/mizua/clawd
-git clone https://github.com/NikoCloud/living-memory-engine lme-review
-cd lme-review
+git clone https://github.com/NikoCloud/living-memory-engine
+cd living-memory-engine
 python -m venv .venv
 .venv\Scripts\activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
